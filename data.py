@@ -1,7 +1,7 @@
 # data.py
 import argparse
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset
-from summarize_translate import pack_texts
+from common import pack_texts, count_bytes, filter_to_byte_budget, byte_premiums, eng_100M_bytes, eng_33M_bytes, nld_33M_bytes, zho_33M_bytes
 
 FLORES_DATASET = "openlanguagedata/flores_plus"
 FLORES_SPLIT = "dev"
@@ -11,20 +11,6 @@ FLORES_LANG_CODES = {
     "zho": "cmn_Hans",
 }
 
-byte_premiums = {
-    'eng': 1,
-    'nld': 1.051606,
-    'zho': 0.935966,
-}
-
-eng_100M_bytes = 539181484
-eng_33M_bytes = eng_100M_bytes // 3
-nld_33M_bytes = eng_33M_bytes * byte_premiums['nld']
-zho_33M_bytes = eng_33M_bytes * byte_premiums['zho']
-
-
-def count_bytes(batch):
-    return {'bytes': [len(text.encode('utf-8')) for text in batch['text']]}
 
 
 def total_column_bytes(dataset, column):
@@ -52,17 +38,6 @@ def build_flores_test(split=FLORES_SPLIT):
         part = load_flores_language(lang_key, split=split)
         parts.append(part.map(count_bytes, batched=True))
     return concatenate_datasets(parts)
-
-
-def filter_to_byte_budget(dataset, max_bytes):
-    total = 0
-    end = 0
-    for nbytes in dataset['bytes']:
-        if total + nbytes > max_bytes:
-            break
-        total += nbytes
-        end += 1
-    return dataset.select(range(end))
 
 
 def build_baseline_dataset():

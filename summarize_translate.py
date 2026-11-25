@@ -6,9 +6,8 @@ from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from data import count_bytes, eng_33M_bytes, filter_to_byte_budget
-
-MODEL_NAME = "unsloth/Qwen2.5-3B-Instruct-bnb-4bit/"
+# summarize_translate.py
+from common import pack_texts, count_bytes, eng_33M_bytes, filter_to_byte_budget
 
 LANG_DATASETS = {
     "english": "BabyLM-community/BabyLM-2026-Strict",
@@ -19,96 +18,6 @@ LANG_DATASETS = {
 def _text_byte_len(text):
     return len(text.encode("utf-8"))
 
-
-def _split_text_by_bytes(text, chunk_size):
-    encoded = text.encode("utf-8")
-    if len(encoded) <= chunk_size:
-        return [text]
-
-    chunks = []
-    start = 0
-    while start < len(encoded):
-        end = min(start + chunk_size, len(encoded))
-        if end < len(encoded):
-            while end > start and (encoded[end] & 0xC0) == 0x80:
-                end -= 1
-            if end == start:
-                end = start + 1
-                while end < len(encoded) and (encoded[end] & 0xC0) == 0x80:
-                    end += 1
-        chunks.append(encoded[start:end].decode("utf-8"))
-        start = end
-    return chunks
-
-
-def _pack_texts_by_words(texts, chunk_size):
-    chunks = []
-    current = []
-    current_len = 0
-
-    for text in texts:
-        words = text.split()
-        n_words = len(words)
-
-        if n_words > chunk_size:
-            if current:
-                chunks.append(" ".join(current))
-                current = []
-                current_len = 0
-            for start in range(0, n_words, chunk_size):
-                chunks.append(" ".join(words[start : start + chunk_size]))
-            continue
-
-        if current_len > 0 and current_len + n_words > chunk_size:
-            chunks.append(" ".join(current))
-            current = words
-            current_len = n_words
-        else:
-            current.extend(words)
-            current_len += n_words
-
-    if current:
-        chunks.append(" ".join(current))
-    return chunks
-
-
-def _pack_texts_by_bytes(texts, chunk_size):
-    chunks = []
-    current_parts = []
-    current_len = 0
-
-    def flush():
-        nonlocal current_parts, current_len
-        if current_parts:
-            chunks.append(" ".join(current_parts))
-            current_parts = []
-            current_len = 0
-
-    for text in texts:
-        text_bytes = _text_byte_len(text)
-
-        if text_bytes > chunk_size:
-            flush()
-            chunks.extend(_split_text_by_bytes(text, chunk_size))
-            continue
-
-        sep_bytes = 1 if current_parts else 0
-        if current_len > 0 and current_len + sep_bytes + text_bytes > chunk_size:
-            flush()
-            current_parts = [text]
-            current_len = text_bytes
-        else:
-            current_parts.append(text)
-            current_len += sep_bytes + text_bytes
-
-    flush()
-    return chunks
-
-
-def pack_texts(texts, chunk_size, mode="words"):
-    if mode == "bytes":
-        return _pack_texts_by_bytes(texts, chunk_size)
-    return _pack_texts_by_words(texts, chunk_size)
 
 
 def build_summarize_prompt(text, summary_length):
@@ -192,6 +101,11 @@ def parse_args():
     parser.add_argument("--tgt_lang", type=str, default="Dutch")
     parser.add_argument("--pack", action="store_true", help="pack texts into chunks before translate (always on for summarize)")
     parser.add_argument("--no_translate", action="store_true", help="with --mode translate: write packed/raw texts and exit")
+   
+    parser.add_argument("--attn_impl", type=str, default="flash_attention_3",
+    help="flash_attention_3 on NVIDIA GPUs, sdpa on Mac/CPU")
+    parser.add_argument('--model', type=str, default="unsloth/Qwen2.5-3B-Instruct-bnb-4bit", help="HF model used to summarize/translate")
+    parser.add_argument('--max_examples', type=int, default=None, help="Only process the frist N chunks")
     return parser.parse_args()
 
 
@@ -201,6 +115,10 @@ def main():
     if args.mode == "summarize":
         texts = load_summarize_texts(args.lang)
         texts_to_process = pack_texts(texts, args.chunk_size, mode=args.pack_mode)
+
+        if args.max_examples is not None:
+            texts_to_process = texts_to_process[: args.max_examples]
+        
         print(f"Packed {len(texts)} texts into {len(texts_to_process)} chunks ({args.pack_mode})")
         output_path = args.output_path or "summaries.jsonl"
         out_key = "summary"
@@ -210,8 +128,12 @@ def main():
         if args.pack:
             texts_to_process = pack_texts(texts, args.chunk_size, mode=args.pack_mode)
             print(f"Packed {len(texts)} texts into {len(texts_to_process)} chunks ({args.pack_mode})")
+            
         else:
             texts_to_process = texts
+            
+        if args.max_examples is not None:
+            texts_to_process = texts_to_process[: args.max_examples]
 
         if args.no_translate:
             output_path = args.output_path or "texts.jsonl"
@@ -226,15 +148,15 @@ def main():
         out_key = args.tgt_lang.lower()
         prompt_fn = lambda text: build_translate_prompt(text, args.tgt_lang)
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL_NAME,
+        args.model,
         device_map="auto",
-        attn_implementation="flash_attention_3",
+        attn_implementation=args.attn_impl,
     )
     device = next(model.parameters()).device
     model.eval()

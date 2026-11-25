@@ -15,6 +15,9 @@ from tqdm import tqdm
 from trl.data_utils import pack_dataset
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
 
+
+DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+
 try:
     import wandb
 except ImportError:
@@ -65,6 +68,11 @@ parser.add_argument('--resume', nargs='?', const='auto', default=None,
 parser.add_argument('--flop_estimate', action='store_true',
     help='Estimate total training FLOPs from one forward-backward pass times total optimizer steps, then exit',
 )
+
+parser.add_argument('--attn_impl', type=str, default='flash_attention_3', help="flash_attention_3 on NVIDIA GPUs, sdpa on Mac/CPU")
+
+parser.add_argument('--max_examples', type=int, default=None, help="Only process the frist N chunks")
+
 args = parser.parse_args()
 
 def build_model(args):
@@ -93,7 +101,7 @@ def build_model(args):
         max_position_embeddings=args.max_seq_len,
         rms_norm_eps=1e-6,
         sliding_window=args.attn_len,
-        attn_implementation='flash_attention_3',
+        attn_implementation=args.attn_impl,
     )
     model = Qwen3ForCausalLM(config)
     return model
@@ -110,7 +118,7 @@ def eval_loop(model, tokenizer, dataset, args):
         collate_fn=collator,
         shuffle=False,
         num_workers=args.cpus,
-        pin_memory=True,
+        pin_memory=(DEVICE == "cuda"),
     )
 
     model.eval()
@@ -121,7 +129,7 @@ def eval_loop(model, tokenizer, dataset, args):
     with torch.inference_mode():
         for batch in dataloader:
             batch = {k: v.to(device=model.device, non_blocking=True) for k, v in batch.items()}
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+            with torch.amp.autocast(device_type=DEVICE, dtype=torch.bfloat16, enabled=True):
                 outputs = model(**batch)
 
             labels = batch["labels"]
@@ -156,7 +164,7 @@ def _measure_fwd_bwd_flops(model, batch, args):
     batch = {k: v.to(device=model.device, non_blocking=True) for k, v in batch.items()}
 
     def _run_fwd_bwd():
-        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+        with torch.amp.autocast(device_type=DEVICE, dtype=torch.bfloat16, enabled=True):
             outputs = model(**batch)
             loss = outputs.loss
         (loss / args.grad_acc).backward()
@@ -190,7 +198,7 @@ def estimate_training_flops(model, tokenizer, dataset, args):
         collate_fn=collator,
         shuffle=True,
         num_workers=args.cpus,
-        pin_memory=True,
+        pin_memory=(DEVICE == "cuda"),
     )
 
     micro_steps_per_epoch = len(dataloader)
@@ -198,7 +206,7 @@ def estimate_training_flops(model, tokenizer, dataset, args):
     total_steps = args.epochs * steps_per_epoch
 
     model.train()
-    model = model.to(device="cuda:0")
+    model = model.to(device=DEVICE)
     batch = next(iter(dataloader))
     flops_per_pass = _measure_fwd_bwd_flops(model, batch, args)
     total_flops = flops_per_pass * total_steps
@@ -402,7 +410,7 @@ def train_loop(
     args,
 ):
     batch = {k: v.to(device=model.device, non_blocking=True) for k, v in batch.items()}
-    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+    with torch.amp.autocast(device_type=DEVICE, dtype=torch.bfloat16, enabled=True):
         outputs = model(**batch)
         loss = outputs.loss
     (loss / args.grad_acc).backward()
@@ -497,7 +505,7 @@ def train_model(model, tokenizer, dataset, args):
     ckpt_dir, ckpt_state = _load_checkpoint_state(args.resume, args.output_path)
     if ckpt_dir is not None:
         print(f"Resuming from checkpoint: {ckpt_dir}")
-        model = Qwen3ForCausalLM.from_pretrained(ckpt_dir, attn_implementation="flash_attention_3")
+        model = Qwen3ForCausalLM.from_pretrained(ckpt_dir, attn_implementation=args.attn_impl)
 
     train_dataset = dataset["train"]
     collator = DataCollatorForLanguageModeling(
@@ -516,12 +524,12 @@ def train_model(model, tokenizer, dataset, args):
             shuffle=True,
             generator=g,
             num_workers=args.cpus,
-            pin_memory=True,
+            pin_memory=(DEVICE == "cuda"),
         )
     dataloader = make_dataloader(epoch=0)
 
     model.train()
-    model = model.to(device="cuda:0")
+    model = model.to(device=DEVICE)
 
     if args.compile:
         model = torch.compile(model)
@@ -704,6 +712,11 @@ def main():
         dataset = load_dataset(args.dataset)
     except FileNotFoundError:
         dataset = load_from_disk(args.dataset)
+
+    # take `max_examples` from the dataset before tokenising
+    if args.max_examples is not None:
+        train = dataset["train"].shuffle(seed=args.seed)
+        dataset["train"] = train.select(range(min(args.max_examples, len(train))))
     for split in dataset.keys():
         column_names = dataset[split].column_names
         dataset[split] = dataset[split].map(

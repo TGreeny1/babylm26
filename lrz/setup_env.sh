@@ -28,9 +28,11 @@ conda activate "$ENV_NAME"
 # 3. Packages: same pins as on the Mac. On Linux, pip's torch wheel ships with CUDA.
 #    `kernels` lets transformers fetch a prebuilt flash-attention 3 for the H100
 #    (kernels-community/vllm-flash-attn3) instead of compiling flash-attn from source.
+#    kernels is pinned to the range transformers 5.5.4 supports: from 0.13 on,
+#    get_kernel() demands a version/revision that transformers doesn't pass.
 python -m pip install --upgrade pip -q
 python -m pip install "torch==2.10.*" "transformers==5.5.4" "trl==1.2.0" \
-    datasets sentencepiece protobuf accelerate tqdm numpy kernels wandb
+    datasets sentencepiece protobuf accelerate tqdm numpy "kernels>=0.12,<0.13" wandb
 
 # 4. Pre-download into ~/.cache/huggingface (shared with the compute nodes via $HOME)
 echo ">> Pre-downloading dataset, tokenizer and FA3 kernel"

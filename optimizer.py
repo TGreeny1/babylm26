@@ -43,6 +43,9 @@ class OptimizerGroup(optim.Optimizer):
             )
         for opt, sd in zip(self.optimizers, state_dict["optimizers"]):
             opt.load_state_dict(sd)
+        # load_state_dict replaced each child's param_group dicts; re-link them
+        # so the LR scheduler (which reads self.param_groups) reaches AdamW/Muon again
+        self.param_groups = [pg for opt in self.optimizers for pg in opt.param_groups]
 
 
 def build_optimizer(model, learning_rate):

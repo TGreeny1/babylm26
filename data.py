@@ -368,11 +368,15 @@ def build_monolingual_dataset(lang, source=None, budget_m=100.0, chunk_size=512,
     else:
         test_data = build_flores_test(langs=(lang,))
 
-    train = Dataset.from_dict({"text": pack_texts(list(data["text"]), chunk_size)})
-    train = train.map(count_bytes, batched=True, num_proc=cpus)
+    # Count bytes and words in this process: a multiprocess map would copy the whole
+    # in-memory dataset into every worker, which ran out of memory on the LRZ login node.
+    chunks = pack_texts(list(data["text"]), chunk_size)
+    del data
+    words = sum(len(t.split()) for t in chunks)
+    train = Dataset.from_dict({"text": chunks, "bytes": [len(t.encode("utf-8")) for t in chunks]})
+    del chunks
 
     all_data = DatasetDict({"train": train, "test": test_data})
-    words = sum(len(t.split()) for t in train["text"])
     print(f"Train: {len(train):,} chunks, {sum(train['bytes']):,} bytes, {words:,} whitespace words")
     print(f"Test ({test}): {len(test_data):,} examples")
     out_dir = out_dir or f"data/{lang}_{budget_m:g}M"

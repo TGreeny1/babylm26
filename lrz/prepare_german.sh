@@ -26,8 +26,16 @@ CPUS="${CPUS:-8}"
 ENG_DIR="data/eng_${BUDGET_M}M"
 DEU_DIR="data/deu_${BUDGET_M}M"
 
-python data.py --dataset mono --lang eng --source "$ENG_SOURCE" --budget_m "$BUDGET_M" --out_dir "$ENG_DIR" --cpus "$CPUS"
-python data.py --dataset mono --lang deu --source "$DEU_SOURCE" --budget_m "$BUDGET_M" --out_dir "$DEU_DIR" --cpus "$CPUS"
+# Corpora that are already built are skipped, so a rerun picks up where a failed one stopped
+# (delete the folder to rebuild it).
+for LANG_SRC in "eng:$ENG_SOURCE:$ENG_DIR" "deu:$DEU_SOURCE:$DEU_DIR"; do
+    IFS=: read -r LANG SRC DIR <<< "$LANG_SRC"
+    if [ -f "$DIR/dataset_dict.json" ]; then
+        echo ">> $DIR exists, skipping"
+    else
+        python data.py --dataset mono --lang "$LANG" --source "$SRC" --budget_m "$BUDGET_M" --out_dir "$DIR" --cpus "$CPUS"
+    fi
+done
 
 # One tokenizer for every model in the comparison, trained on equal samples of both languages.
 python train_tokenizer.py \

@@ -1,9 +1,12 @@
 # data.py
 import argparse
 import os
+import shutil
+import tempfile
 import numpy as np
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset
-from common import pack_texts, count_bytes, filter_to_byte_budget, byte_premiums, eng_100M_bytes, eng_33M_bytes, nld_33M_bytes, zho_33M_bytes
+from datasets import Dataset, DatasetDict, Features, Value, concatenate_datasets, load_dataset, load_from_disk
+from datasets.arrow_writer import ArrowWriter
+from common import iter_pack_texts_by_words, pack_texts, count_bytes, filter_to_byte_budget, byte_premiums, eng_100M_bytes, eng_33M_bytes, nld_33M_bytes, zho_33M_bytes
 
 FLORES_DATASET = "openlanguagedata/flores_plus"
 FLORES_SPLIT = "dev"
@@ -368,21 +371,31 @@ def build_monolingual_dataset(lang, source=None, budget_m=100.0, chunk_size=512,
     else:
         test_data = build_flores_test(langs=(lang,))
 
-    # Count bytes and words in this process: a multiprocess map would copy the whole
-    # in-memory dataset into every worker, which ran out of memory on the LRZ login node.
-    chunks = pack_texts(list(data["text"]), chunk_size)
-    del data
-    words = sum(len(t.split()) for t in chunks)
-    train = Dataset.from_dict({"text": chunks, "bytes": [len(t.encode("utf-8")) for t in chunks]})
-    del chunks
-
-    all_data = DatasetDict({"train": train, "test": test_data})
-    print(f"Train: {len(train):,} chunks, {sum(train['bytes']):,} bytes, {words:,} whitespace words")
-    print(f"Test ({test}): {len(test_data):,} examples")
+    # Stream the packed chunks to an Arrow file instead of building them in memory:
+    # holding the texts, the chunks and the table at once (~5 GB for German) got the
+    # job killed on the LRZ login node.
     out_dir = out_dir or f"data/{lang}_{budget_m:g}M"
-    all_data.save_to_disk(out_dir)
+    tmp_dir = tempfile.mkdtemp(prefix=".pack-", dir=os.path.dirname(os.path.abspath(out_dir)))
+    try:
+        tmp_file = os.path.join(tmp_dir, "train.arrow")
+        words = 0
+        features = Features({"text": Value("string"), "bytes": Value("int64")})
+        with ArrowWriter(path=tmp_file, features=features) as writer:
+            texts = (t for batch in data.iter(batch_size=1000) for t in batch["text"])
+            for chunk in iter_pack_texts_by_words(texts, chunk_size):
+                words += len(chunk.split())
+                writer.write({"text": chunk, "bytes": len(chunk.encode("utf-8"))})
+            writer.finalize()
+        train = Dataset.from_file(tmp_file)
+
+        all_data = DatasetDict({"train": train, "test": test_data})
+        print(f"Train: {len(train):,} chunks, {sum(train['bytes']):,} bytes, {words:,} whitespace words")
+        print(f"Test ({test}): {len(test_data):,} examples")
+        all_data.save_to_disk(out_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     print(f"Saved to {out_dir}")
-    return all_data
+    return load_from_disk(out_dir)
 
 
 if __name__ == '__main__':

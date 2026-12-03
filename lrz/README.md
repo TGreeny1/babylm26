@@ -86,7 +86,9 @@ hf auth login
 bash lrz/prepare_german.sh
 ```
 
-This builds `data/eng_100M`, `data/deu_100M` (both 100M English-equivalent words, packed into 512-word chunks) and `tokenizers/eng_deu`, a BPE tokenizer trained on both languages at the minimum vocabulary size, like the original recipe (`VOCAB_SIZE=40000` for a larger one). It prints the German byte premium it computes from FLORES+. Put that value into `common.byte_premiums` so later rebuilds don't depend on FLORES. If the login node kills the tokenizer step, run the script in an interactive CPU job instead. For Bunzeck et al.'s 16.5M-word corpus, use `DEU_SOURCE=bbunzeck/babylm-german BUDGET_M=16.5`.
+This builds `data/eng_100M`, `data/deu_100M` (packed into 512-word chunks) and `tokenizers/eng_deu`, a BPE tokenizer trained on both languages at the minimum vocabulary size, like the original recipe (`VOCAB_SIZE=40000` for a larger one). Folders that already exist are skipped, so after a failure just run it again. If the login node kills it, run the script in an interactive CPU job instead. For Bunzeck et al.'s 16.5M-word corpus, use `DEU_SOURCE=bbunzeck/babylm-german BUDGET_M=16.5`.
+
+The budget is 100M English-equivalent words (539M bytes of English; German gets 1.188730× as many bytes, its FLORES+ byte premium, now in `common.byte_premiums`). `babylm-deu` is smaller than that (569M bytes, 108M whitespace words, about 89M English-equivalent words), so the German set is the whole corpus, and the script warns that it is below the budget. The comparison isn't affected: both German runs see exactly this data.
 
 **3. Training.** Each run takes about 15 h at 100M words × 10 epochs, so one 2-day job is enough; a second job in the chain is a spare.
 

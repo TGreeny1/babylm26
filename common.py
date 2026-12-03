@@ -44,8 +44,8 @@ def _split_text_by_bytes(text, chunk_size):
         start = end
     return chunks
 
-def _pack_texts_by_words(texts, chunk_size):
-    chunks = []
+def iter_pack_texts_by_words(texts, chunk_size):
+    """Yield the chunks of _pack_texts_by_words one at a time (texts can be any iterable)."""
     current = []
     current_len = 0
 
@@ -55,15 +55,15 @@ def _pack_texts_by_words(texts, chunk_size):
 
         if n_words > chunk_size:
             if current:
-                chunks.append(" ".join(current))
+                yield " ".join(current)
                 current = []
                 current_len = 0
             for start in range(0, n_words, chunk_size):
-                chunks.append(" ".join(words[start : start + chunk_size]))
+                yield " ".join(words[start : start + chunk_size])
             continue
 
         if current_len > 0 and current_len + n_words > chunk_size:
-            chunks.append(" ".join(current))
+            yield " ".join(current)
             current = words
             current_len = n_words
         else:
@@ -71,8 +71,10 @@ def _pack_texts_by_words(texts, chunk_size):
             current_len += n_words
 
     if current:
-        chunks.append(" ".join(current))
-    return chunks
+        yield " ".join(current)
+
+def _pack_texts_by_words(texts, chunk_size):
+    return list(iter_pack_texts_by_words(texts, chunk_size))
 
 def _pack_texts_by_bytes(texts, chunk_size):
     chunks = []

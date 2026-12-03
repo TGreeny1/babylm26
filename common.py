@@ -2,6 +2,7 @@ byte_premiums = {
     'eng': 1,
     'nld': 1.051606,
     'zho': 0.935966,
+    'deu': 1,
 }
 
 eng_100M_bytes = 539181484

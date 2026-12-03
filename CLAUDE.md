@@ -36,15 +36,18 @@ The official pipeline is `babylm-org/babylm-eval` (separate repo, not part of th
 ## Code map
 
 - `train.py`: training loop (Qwen3ForCausalLM, Muon + AdamW via `optimizer.py`, sequence packing, BabyLM checkpoint schedule). Tokenizer loads as `DebertaV2Tokenizer` from a sentencepiece model.
-- `data.py`: builds datasets with byte budgets per language and FLORES test splits. Only eng/nld/zho builders exist.
-- `common.py`: byte premiums (eng/nld/zho only), byte budgets, text packing.
-- `train_tokenizer.py`: sentencepiece BPE tokenizer.
+- `data.py`: builds datasets with byte budgets per language and FLORES test splits. `--dataset mono --lang eng|deu` builds one language at a budget in English-equivalent words. The German byte premium is computed from FLORES+ if `common.byte_premiums` doesn't have it.
+- `common.py`: byte premiums (eng/nld/zho), byte budgets, text packing.
+- `train_tokenizer.py`: sentencepiece BPE tokenizer from one or more datasets; `--hf_dir` saves an exact Hugging Face version.
 - `summarize_translate.py`: LLM preprocessing used in the original paper. Not needed for my project.
 - `lrz/`: LRZ AI Systems scripts (setup, smoke test, chained 2-day jobs). See `lrz/README.md`.
 
 ## Gotchas
 
-- `--resume` restores the optimizer, scheduler, step count and RNG state. It **cannot** start the German stage of English→German. That needs a weights-only `--init_from <checkpoint>` flag (not written yet).
+- `--resume` restores the optimizer, scheduler, step count and RNG state, so the German stage of English→German starts with `--init_from <checkpoint>` (weights only, fresh optimizer and schedule). When a run has its own checkpoints, `--resume` wins and `--init_from` is skipped.
+- Tokenizers: in transformers 5, `DebertaV2Tokenizer` rebuilds any sentencepiece BPE model as Unigram with byte fallback off (~50% more tokens on German, `<unk>` for unseen characters). Lukas's `leukas/Qwenfant-0.1B` loads that way. Our tokenizers come from `train_tokenizer.py --hf_dir`, which converts the BPE exactly. `train.py`'s `load_tokenizer` loads those with `AutoTokenizer`.
+- The original recipe uses the minimum vocabulary size (Qwenfant: 3,191 tokens). `train_tokenizer.py --vocab_size 0` does the same; for English+German that is a few hundred pieces, close to character level.
+- The German pipeline is `lrz/prepare_german.sh` (data + tokenizer) and then `lrz/submit_chain.sh` with `RUN_NAME`/`TOKENIZER`/`DATASET`/`SEED`/`INIT_FROM`/`AFTER`. See `lrz/README.md`.
 - `--save_babylm_checkpoints` names checkpoints `chck_1M` … `chck_1000M` by fractions of total steps. The names assume 100M words × 10 epochs, so for other data sizes they are not word counts.
 - Both compared models must share one tokenizer, trained on English + German together.
 - Subword models score lower than character models on the word-level tests. That is tokenization, not interference.

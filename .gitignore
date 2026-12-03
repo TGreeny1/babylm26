@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# macOS Finder
+.DS_Store
+
+# Built corpora and tokenizers (data.py, train_tokenizer.py)
+/data/
+/tokenizers/

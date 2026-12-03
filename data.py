@@ -1,5 +1,7 @@
 # data.py
 import argparse
+import os
+import numpy as np
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset
 from common import pack_texts, count_bytes, filter_to_byte_budget, byte_premiums, eng_100M_bytes, eng_33M_bytes, nld_33M_bytes, zho_33M_bytes
 
@@ -9,6 +11,14 @@ FLORES_LANG_CODES = {
     "eng": "eng_Latn",
     "nld": "nld_Latn",
     "zho": "cmn_Hans",
+    "deu": "deu_Latn",
+}
+
+# Default training corpus per language for the monolingual builder.
+# BabyLM-community/babylm-deu is gated: accept its terms on Hugging Face and log in first.
+MONO_SOURCES = {
+    "eng": "BabyLM-community/BabyLM-2026-Strict",
+    "deu": "BabyLM-community/babylm-deu",
 }
 
 
@@ -31,10 +41,10 @@ def load_flores_language(lang_key, split=FLORES_SPLIT):
     return ds.remove_columns([c for c in ds.column_names if c != "text"])
 
 
-def build_flores_test(split=FLORES_SPLIT):
+def build_flores_test(split=FLORES_SPLIT, langs=("eng", "nld", "zho")):
     """FLORES+ dev/devtest: one monolingual sentence per example."""
     parts = []
-    for lang_key in ("eng", "nld", "zho"):
+    for lang_key in langs:
         part = load_flores_language(lang_key, split=split)
         parts.append(part.map(count_bytes, batched=True))
     return concatenate_datasets(parts)
@@ -288,9 +298,103 @@ def build_packed_dataset(chunk_size=512):
     all_data.save_to_disk('data/packed_dataset')
     return all_data
 
+def compute_byte_premium(lang, split=FLORES_SPLIT):
+    """Bytes `lang` needs per byte of English, measured on parallel FLORES+ sentences."""
+    eng = load_flores_language("eng", split=split)
+    tgt = load_flores_language(lang, split=split)
+    if len(eng) != len(tgt):
+        raise ValueError(f"FLORES+ {split} is not parallel: eng={len(eng)}, {lang}={len(tgt)}")
+    return total_column_bytes(tgt, "text") / total_column_bytes(eng, "text")
+
+
+def get_byte_premium(lang, override=None):
+    if override is not None:
+        return override
+    if lang in byte_premiums:
+        return byte_premiums[lang]
+    premium = compute_byte_premium(lang)
+    print(
+        f"Byte premium for {lang}, computed from FLORES+ {FLORES_SPLIT}: {premium:.6f}. "
+        f"Add it to common.byte_premiums to fix the value."
+    )
+    return premium
+
+
+def sample_to_byte_budget(dataset, max_bytes, seed=0):
+    """Random documents up to `max_bytes`, kept in their original order.
+
+    Unlike filter_to_byte_budget, this doesn't drop whole sources that sit at the
+    end of the corpus when the budget is smaller than the corpus.
+    """
+    sizes = np.asarray(dataset["bytes"])
+    total = int(sizes.sum())
+    if total <= max_bytes:
+        print(f"Source has {total:,} bytes, within the {max_bytes:,}-byte budget: using all of it")
+        return dataset
+    chosen = []
+    used = 0
+    for i in np.random.default_rng(seed).permutation(len(sizes)):
+        if used + sizes[i] <= max_bytes:
+            chosen.append(int(i))
+            used += int(sizes[i])
+    print(f"Sampled {len(chosen):,} of {len(sizes):,} documents: {used:,} of {total:,} bytes")
+    return dataset.select(sorted(chosen))
+
+
+def build_monolingual_dataset(lang, source=None, budget_m=100.0, chunk_size=512, test="flores",
+                              seed=0, byte_premium=None, out_dir=None, cpus=8):
+    """One language, sized to `budget_m` million English-equivalent words, packed like build_packed_dataset.
+
+    The budget is in English-equivalent bytes (eng_100M_bytes scaled by the byte
+    premium), so every language gets the same amount of content.
+    """
+    source = source or MONO_SOURCES[lang]
+    premium = 1.0 if lang == "eng" else get_byte_premium(lang, byte_premium)
+    budget = int(eng_100M_bytes * budget_m / 100 * premium)
+    print(f"{lang}: source {source}, budget {budget_m:g}M English-equivalent words = {budget:,} bytes (premium {premium:.6f})")
+
+    data = load_dataset(source, split="train")
+    data = data.select_columns(["text"])
+    data = data.filter(lambda batch: [bool(t and t.strip()) for t in batch["text"]], batched=True, num_proc=cpus)
+    data = data.map(count_bytes, batched=True, num_proc=cpus)
+    data = sample_to_byte_budget(data, budget, seed=seed)
+    if sum(data["bytes"]) < 0.95 * budget:
+        print(f"WARNING: only {sum(data['bytes']):,} bytes available, below 95% of the budget")
+
+    if test == "heldout":
+        # Hold out 1,000 random documents when FLORES+ isn't available (it is gated).
+        split = data.train_test_split(test_size=min(1000, len(data) // 10), seed=seed)
+        data, test_data = split["train"], split["test"].select_columns(["text"]).map(count_bytes, batched=True)
+    else:
+        test_data = build_flores_test(langs=(lang,))
+
+    train = Dataset.from_dict({"text": pack_texts(list(data["text"]), chunk_size)})
+    train = train.map(count_bytes, batched=True, num_proc=cpus)
+
+    all_data = DatasetDict({"train": train, "test": test_data})
+    words = sum(len(t.split()) for t in train["text"])
+    print(f"Train: {len(train):,} chunks, {sum(train['bytes']):,} bytes, {words:,} whitespace words")
+    print(f"Test ({test}): {len(test_data):,} examples")
+    out_dir = out_dir or f"data/{lang}_{budget_m:g}M"
+    all_data.save_to_disk(out_dir)
+    print(f"Saved to {out_dir}")
+    return all_data
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset', type=str, default='baseline')
+    # Options for --dataset mono (one language, e.g. the German-only and English-stage corpora)
+    parser.add_argument('--lang', type=str, choices=sorted(MONO_SOURCES), help='Language for --dataset mono')
+    parser.add_argument('--source', type=str, default=None, help='Hugging Face dataset with a text column (default: MONO_SOURCES[lang])')
+    parser.add_argument('--budget_m', type=float, default=100.0, help='Million English-equivalent words')
+    parser.add_argument('--chunk_size', type=int, default=512, help='Words per packed chunk')
+    parser.add_argument('--test', type=str, default='flores', choices=['flores', 'heldout'],
+                        help='Eval split: FLORES+ dev (gated) or 1,000 held-out training documents')
+    parser.add_argument('--byte_premium', type=float, default=None, help='Override the computed byte premium')
+    parser.add_argument('--seed', type=int, default=0, help='Seed for sampling documents to the budget')
+    parser.add_argument('--out_dir', type=str, default=None, help='Default: data/<lang>_<budget>M')
+    parser.add_argument('--cpus', type=int, default=min(20, os.cpu_count() or 1))
     args = parser.parse_args()
 
     if args.dataset == 'baseline':
@@ -305,5 +409,13 @@ if __name__ == '__main__':
         build_summarized_dataset()
     elif args.dataset == 'packed':
         build_packed_dataset()
+    elif args.dataset == 'mono':
+        if args.lang is None:
+            parser.error('--dataset mono needs --lang')
+        build_monolingual_dataset(
+            args.lang, source=args.source, budget_m=args.budget_m, chunk_size=args.chunk_size,
+            test=args.test, seed=args.seed, byte_premium=args.byte_premium,
+            out_dir=args.out_dir, cpus=args.cpus,
+        )
     else:
         raise ValueError(f"Invalid dataset: {args.dataset}")

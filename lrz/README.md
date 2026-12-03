@@ -70,6 +70,46 @@ Or submit a single job with `sbatch lrz/train.sbatch`. For other sizes, use `MOD
 
 Checkpoints go to `~/babylm26-runs/qwenfant-<size>/chck_1M … chck_1000M`.
 
+## German interference experiments
+
+Two models with the same recipe and tokenizer: **German-only**, and **English→German** (an English model, continued on the same German data). See `CLAUDE.md` for the research question.
+
+**1. Hugging Face access (once).** On huggingface.co, accept the terms of `BabyLM-community/babylm-deu` and `openlanguagedata/flores_plus`. Then on the login node:
+
+```bash
+hf auth login
+```
+
+**2. Data and tokenizer (once, login node, roughly 30–60 min).**
+
+```bash
+bash lrz/prepare_german.sh
+```
+
+This builds `data/eng_100M`, `data/deu_100M` (both 100M English-equivalent words, packed into 512-word chunks) and `tokenizers/eng_deu`, a BPE tokenizer trained on both languages at the minimum vocabulary size, like the original recipe (`VOCAB_SIZE=40000` for a larger one). It prints the German byte premium it computes from FLORES+. Put that value into `common.byte_premiums` so later rebuilds don't depend on FLORES. If the login node kills the tokenizer step, run the script in an interactive CPU job instead. For Bunzeck et al.'s 16.5M-word corpus, use `DEU_SOURCE=bbunzeck/babylm-german BUDGET_M=16.5`.
+
+**3. Training.** Each run takes about 15 h at 100M words × 10 epochs, so one 2-day job is enough; a second job in the chain is a spare.
+
+German-only:
+
+```bash
+RUN_NAME=deu-only-s0 SEED=0 TOKENIZER=tokenizers/eng_deu DATASET=data/deu_100M bash lrz/submit_chain.sh 2
+```
+
+English stage (note the last job id it prints):
+
+```bash
+RUN_NAME=eng-s0 SEED=0 TOKENIZER=tokenizers/eng_deu DATASET=data/eng_100M bash lrz/submit_chain.sh 2
+```
+
+German stage, starting once the English stage's last job has ended (`AFTER`), from its final weights with a fresh optimizer and schedule:
+
+```bash
+AFTER=<last English job id> RUN_NAME=eng-deu-s0 SEED=0 TOKENIZER=tokenizers/eng_deu DATASET=data/deu_100M INIT_FROM=$HOME/babylm26-runs/eng-s0/chck_1000M bash lrz/submit_chain.sh 2
+```
+
+Repeat with `SEED=1`, `SEED=2` (and new `RUN_NAME`s) for more seeds. The German-only run and the German stage see the same data for the same number of steps, so their checkpoints `chck_1M` … `chck_1000M` line up at equal German exposure.
+
 ## Things to know
 
 - **Losing progress on resume:** a job stopped by the time limit continues from the newest `chck_*` folder. Late in training these are 10% of the run apart, so up to ~10% of a job's work can be redone. Queue one spare job in the chain.

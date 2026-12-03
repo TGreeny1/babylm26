@@ -8,6 +8,7 @@ import random
 import shutil
 from torch.utils.data import DataLoader
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM, Qwen3Config
+from transformers import AutoTokenizer
 from transformers.models.deberta_v2.tokenization_deberta_v2 import DebertaV2Tokenizer
 from transformers.trainer_utils import set_seed
 import torch
@@ -72,6 +73,11 @@ parser.add_argument('--flop_estimate', action='store_true',
 parser.add_argument('--attn_impl', type=str, default='flash_attention_3', help="flash_attention_3 on NVIDIA GPUs, sdpa on Mac/CPU")
 
 parser.add_argument('--max_examples', type=int, default=None, help="Only process the frist N chunks")
+
+parser.add_argument('--init_from', type=str, default=None,
+    help='Start from the weights of this checkpoint (e.g. the English stage) with a fresh optimizer, '
+         'LR schedule and step count. --resume still takes precedence when the output path has checkpoints.',
+)
 
 args = parser.parse_args()
 
@@ -677,6 +683,27 @@ def train_model(model, tokenizer, dataset, args):
             )
 
 
+def load_tokenizer(name):
+    """DebertaV2Tokenizer for the original recipe (leukas/Qwenfant-0.1B); AutoTokenizer for
+    folders saved by train_tokenizer.py --hf_dir, whose exact BPE DebertaV2Tokenizer can't load."""
+    special_tokens = dict(
+        bos_token="<s>",
+        eos_token="</s>",
+        unk_token="<unk>",
+        pad_token="<pad>",
+        cls_token="<s>",
+        sep_token="</s>",
+        mask_token="<unk>",
+    )
+    config_path = os.path.join(name, "tokenizer_config.json")
+    if os.path.isfile(config_path):
+        with open(config_path, encoding="utf-8") as f:
+            tokenizer_class = json.load(f).get("tokenizer_class")
+        if tokenizer_class != "DebertaV2Tokenizer":
+            return AutoTokenizer.from_pretrained(name, **special_tokens)
+    return DebertaV2Tokenizer.from_pretrained(name, **special_tokens)
+
+
 def main():
     args = parser.parse_args()
     set_seed(args.seed, deterministic=True)
@@ -694,24 +721,27 @@ def main():
         wandb.define_metric("train/*", step_metric="global_step")
         wandb.define_metric("eval/*", step_metric="global_step")
 
-    tokenizer = DebertaV2Tokenizer.from_pretrained(
-        args.vocab,
-        bos_token="<s>",
-        eos_token="</s>",
-        unk_token="<unk>",
-        pad_token="<pad>",
-        cls_token="<s>",
-        sep_token="</s>",
-        mask_token="<unk>",
-    )
+    tokenizer = load_tokenizer(args.vocab)
 
     args.pad_token_id = tokenizer.pad_token_id
     args.vocab_size = len(tokenizer)
-    model = build_model(args)
-    try:
+    resuming = args.resume not in (None, "auto") or (
+        args.resume == "auto" and _find_latest_checkpoint(args.output_path) is not None
+    )
+    if args.init_from and not resuming:
+        print(f"Initializing weights from {args.init_from} (fresh optimizer and schedule)")
+        model = Qwen3ForCausalLM.from_pretrained(args.init_from, attn_implementation=args.attn_impl)
+        if model.config.vocab_size != args.vocab_size:
+            raise ValueError(
+                f"--init_from model has vocab size {model.config.vocab_size}, but the tokenizer has "
+                f"{args.vocab_size}: both stages must use the same tokenizer"
+            )
+    else:
+        model = build_model(args)
+    if os.path.isfile(os.path.join(args.dataset, "dataset_dict.json")):
+        dataset = load_from_disk(args.dataset)  # saved by data.py
+    else:
         dataset = load_dataset(args.dataset)
-    except FileNotFoundError:
-        dataset = load_from_disk(args.dataset)
 
     # take `max_examples` from the dataset before tokenising
     if args.max_examples is not None:
